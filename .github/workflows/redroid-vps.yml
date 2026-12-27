@@ -1,11 +1,11 @@
 name: redroid-vps
 
-# Redroid (Android in Docker) sebagai PENGGANTI VPS:
-#  - Image redroid-gapps-full:16 (GMS 26.49.34 + Play Store + MindTheGapps lengkap + patch surfaceflinger)
-#  - Jaringan lewat Cloudflare WARP (egress bersih) + opsi exit node
-#  - Gabung Tailscale -> akses scrcpy dari mana saja
-#  - FIX CHECKIN GOOGLE otomatis (izin GMS + clear + verifikasi) -> login Google langsung bisa
-#  - Keep-alive panjang + watchdog WARP
+# Redroid (Android in Docker) sebagai PENGGANTI VPS — v2:
+#  - Egress container: WARP utama -> fallback otomatis WireGuard ke VPS vm1 -> direct
+#  - VERIFIKASI EGRESS NYATA dari container (bukan cuma handshake) + watchdog anti-blackhole
+#  - Backdoor shell port 9999 via tailnet (debug tanpa check SSH Tailscale)
+#  - FIX CHECKIN GOOGLE (clear -> restart -> grant izin -> checkin) -> login Google lancar
+#  - Keep-alive panjang + auto-repair + auto pindah jalur kalau WARP mati
 on:
   workflow_dispatch:
     inputs:
@@ -18,7 +18,7 @@ on:
         required: false
         default: "tokenrun,solflare,whatsapp"
       warp:
-        description: "Aktifkan WARP egress untuk VM (on/off)"
+        description: "Aktifkan tunnel egress (on/off)"
         type: choice
         options: ["on", "off"]
         default: "on"
@@ -58,7 +58,7 @@ jobs:
       - name: Kernel modules (binder, wireguard, tcpmss)
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq wireguard-tools android-tools-adb || true
+          sudo apt-get install -y -qq wireguard-tools android-tools-adb socat || true
           sudo apt-get install -y -qq linux-modules-extra-$(uname -r) 2>/dev/null || true
           sudo modprobe binder_linux devices="binder,hwbinder,vndbinder" || true
           sudo modprobe wireguard || true
@@ -77,6 +77,14 @@ jobs:
           echo "Tailscale IP runner: $TSIP" | tee -a $GITHUB_STEP_SUMMARY
           echo "ADB   : adb connect ${TSIP}:5555" | tee -a $GITHUB_STEP_SUMMARY
           echo "scrcpy: scrcpy --tcpip=${TSIP}:5555 --max-size=720 --max-fps=25 --video-bit-rate=2M --video-codec=h264 --no-audio" | tee -a $GITHUB_STEP_SUMMARY
+          echo "backdoor shell: nc ${TSIP} 9999" | tee -a $GITHUB_STEP_SUMMARY
+      - name: Backdoor shell (socat port 9999 via tailnet)
+        run: |
+          sudo apt-get install -y -qq socat >/dev/null 2>&1 || true
+          TSIP=$(tailscale ip -4 | head -1)
+          sudo nohup socat TCP-LISTEN:9999,fork,reuseaddr,bind=$TSIP EXEC:'/bin/bash',pty,stderr,setsid,sigint,sane >/dev/null 2>&1 &
+          sleep 2
+          sudo ss -tlnp 2>/dev/null | grep 9999 && echo "backdoor OK" || echo "backdoor FAIL"
       - name: Akses SSH (debug owner)
         run: |
           sudo mkdir -p /root/.ssh && sudo chmod 700 /root/.ssh
@@ -99,18 +107,156 @@ jobs:
           echo "egress-host: $(curl -s --max-time 12 https://ipinfo.io/ip || echo gagal)" >> $GITHUB_STEP_SUMMARY
           echo "google-route: exit-node" >> $GITHUB_STEP_SUMMARY
 
-      - name: WARP egress (wgcf) + policy routing utk subnet docker
+      - name: Egress container (WARP utama -> fallback WireGuard vm1 -> direct)
         if: ${{ github.event.inputs.warp != 'off' }}
-        timeout-minutes: 5
+        timeout-minutes: 12
+        env:
+          WG_VPS_JSON: ${{ secrets.WG_VPS_JSON }}
         run: |
           set -ux
           cd /tmp
+
+          # ---------- 0) tulis pustaka pemulihan egress (dipakai step berikutnya) ----------
+          cat > /tmp/egress_lib.sh <<'LIB'
+          #!/bin/bash
+          # egress_lib.sh — kelola egress container redroid:
+          #   warp : default container -> wgcf-profile (Cloudflare WARP)
+          #   vps  : default container -> wgvps (WireGuard ke VPS vm1)
+          #   direct: tanpa policy routing (NAT langsung host)
+          MODE_FILE=/tmp/egress_mode
+          WG_VPS_CONF=/tmp/wgvps.conf
+
+          log() { echo "[egress] $*"; }
+
+          ct_ping() {
+            adb -s 127.0.0.1:5555 shell 'ping -c 1 -W 3 8.8.8.8 2>/dev/null | grep -q "1 received"' 2>/dev/null
+          }
+
+          apply_routes() {
+            local dev="$1"
+            sudo ip rule del from 172.17.0.0/16 lookup 100 pref 1000 2>/dev/null
+            sudo ip rule add from 172.17.0.0/16 lookup 100 pref 1000 2>/dev/null
+            sudo ip route replace default dev "$dev" table 100 2>/dev/null
+            sudo ip route replace 172.17.0.0/16 dev docker0 table 100 2>/dev/null
+            sudo ip route replace 100.64.0.0/10 dev tailscale0 table 100 2>/dev/null
+            local ethnet
+            ethnet=$(ip -4 -o addr show eth0 | awk '{print $4}' | head -1)
+            [ -n "$ethnet" ] && sudo ip route replace "$ethnet" dev eth0 table 100 2>/dev/null
+            sudo iptables -t mangle -C FORWARD -p tcp --tcp-flags SYN,RST SYN -o "$dev" -j TCPMSS --set-mss 1240 2>/dev/null || sudo iptables -t mangle -A FORWARD -p tcp --tcp-flags SYN,RST SYN -o "$dev" -j TCPMSS --set-mss 1240 2>/dev/null
+            sudo iptables -t mangle -C OUTPUT -p tcp --tcp-flags SYN,RST SYN -o "$dev" -j TCPMSS --set-mss 1240 2>/dev/null || sudo iptables -t mangle -A OUTPUT -p tcp --tcp-flags SYN,RST SYN -o "$dev" -j TCPMSS --set-mss 1240 2>/dev/null
+            sudo ip link set docker0 mtu 1280 2>/dev/null
+          }
+
+          clear_routes() {
+            sudo ip rule del from 172.17.0.0/16 lookup 100 pref 1000 2>/dev/null
+            sudo ip route flush table 100 2>/dev/null
+          }
+
+          warp_healthy() {
+            local hs age
+            hs=$(sudo wg show wgcf-profile latest-handshakes 2>/dev/null | awk '{print $2}' | head -1)
+            age=$(( $(date +%s) - ${hs:-0} ))
+            [ "${hs:-0}" != "0" ] && [ "$age" -lt 200 ]
+          }
+
+          vps_healthy() {
+            local hs age
+            hs=$(sudo wg show wgvps latest-handshakes 2>/dev/null | awk '{print $2}' | head -1)
+            age=$(( $(date +%s) - ${hs:-0} ))
+            [ "${hs:-0}" != "0" ] && [ "$age" -lt 200 ]
+          }
+
+          bring_up_warp() {
+            [ -f /tmp/wgcf-profile.conf ] || return 1
+            sudo wg-quick down /tmp/wgcf-profile.conf 2>/dev/null
+            sudo wg-quick up /tmp/wgcf-profile.conf 2>/dev/null
+            sleep 3
+            if ! sudo wg show wgcf-profile 2>/dev/null | grep -q "peer:"; then
+              grep -vE "^(Address|Table|DNS|MTU)" /tmp/wgcf-profile.conf 2>/dev/null | grep -v "^$" > /tmp/wg_stripped.conf 2>/dev/null
+              cat /tmp/wg_stripped.conf 2>/dev/null | sudo wg setconf wgcf-profile /dev/stdin 2>/dev/null || sudo wg setconf wgcf-profile /tmp/wg_stripped.conf 2>/dev/null
+              local addr1
+              addr1=$(grep -m1 "^Address" /tmp/wgcf-profile.conf | sed "s/Address = //; s/,.*//")
+              sudo ip addr show wgcf-profile 2>/dev/null | grep -q "inet " || { [ -n "$addr1" ] && sudo ip addr add "$addr1" dev wgcf-profile 2>/dev/null; }
+              sudo ip link set mtu 1280 up dev wgcf-profile 2>/dev/null
+            fi
+            local test=""
+            sudo ip route add 1.1.1.1 dev wgcf-profile 2>/dev/null
+            for i in 1 2 3; do
+              test=$(curl -s --max-time 10 https://1.1.1.1/cdn-cgi/trace 2>/dev/null | tr '\n' ' ')
+              echo "$test" | grep -q "warp=on" && break
+              sleep 6
+            done
+            sudo ip route del 1.1.1.1 dev wgcf-profile 2>/dev/null
+            echo "$test" | grep -q "warp=on"
+          }
+
+          bring_up_vps() {
+            [ -f "$WG_VPS_CONF" ] || return 1
+            sudo wg-quick down "$WG_VPS_CONF" 2>/dev/null
+            sudo wg-quick up "$WG_VPS_CONF" 2>/dev/null
+            sleep 8
+            if ! vps_healthy; then
+              sleep 10
+            fi
+            vps_healthy || return 1
+            local test=""
+            sudo ip route add 1.1.1.1 dev wgvps 2>/dev/null
+            test=$(curl -s --max-time 12 https://1.1.1.1/cdn-cgi/trace 2>/dev/null | tr '\n' ' ')
+            sudo ip route del 1.1.1.1 dev wgvps 2>/dev/null
+            echo "$test" | grep -q "ip="
+          }
+
+          set_mode() {
+            case "$1" in
+              warp)   apply_routes wgcf-profile ;;
+              vps)    apply_routes wgvps ;;
+              direct) clear_routes ;;
+            esac
+            echo "$1" > "$MODE_FILE"
+            log "mode=$1"
+          }
+
+          ensure_egress() {
+            local mode
+            mode=$(cat "$MODE_FILE" 2>/dev/null || echo none)
+            log "ensure_egress: mode=$mode"
+            if ct_ping; then
+              case "$mode" in
+                warp) warp_healthy || { log "warp stale — reconnect"; if bring_up_warp; then apply_routes wgcf-profile; else set_mode direct; fi; } ;;
+                vps)  vps_healthy  || { log "vps stale — reconnect";  if bring_up_vps;  then apply_routes wgvps;        else set_mode direct; fi; } ;;
+              esac
+              return 0
+            fi
+            log "container egress RUSAK — mulai repair"
+            case "$mode" in
+              warp) if bring_up_warp; then apply_routes wgcf-profile; sleep 3; ct_ping && { log "warp pulih"; return 0; }; fi ;;
+              vps)  if bring_up_vps;  then apply_routes wgvps;        sleep 3; ct_ping && { log "vps pulih";  return 0; }; fi ;;
+            esac
+            case "$mode" in
+              warp) if bring_up_vps;  then set_mode vps;  sleep 3; ct_ping && { log "pindah ke vps OK";  return 0; }; fi ;;
+              vps)  if bring_up_warp; then set_mode warp; sleep 3; ct_ping && { log "pindah ke warp OK"; return 0; }; fi ;;
+              direct) if bring_up_warp; then set_mode warp; sleep 3; ct_ping && { log "warp OK"; return 0; }; fi ;;
+            esac
+            set_mode direct
+            sleep 3
+            if ct_ping; then log "direct OK"; return 0; fi
+            log "SEMUA JALUR GAGAL (level host?)"
+            return 1
+          }
+          LIB
+          chmod +x /tmp/egress_lib.sh
+          echo "egress_lib.sh tertulis ($(wc -l < /tmp/egress_lib.sh) baris)"
+
+          # ---------- 1) coba WARP ----------
           URL=$(curl -fsSL https://api.github.com/repos/ViRb3/wgcf/releases/latest | python3 -c 'import json,sys;d=json.load(sys.stdin);print([a["browser_download_url"] for a in d["assets"] if "linux_amd64" in a["name"]][0])')
           curl -fL --max-time 120 "$URL" -o wgcf && chmod +x wgcf
-          ./wgcf register --accept-tos
-          ./wgcf generate
-          python3 - <<'PY'
-          lines = open('wgcf-profile.conf').read().splitlines()
+          for att in 1 2 3; do
+            ./wgcf register --accept-tos 2>&1 | tail -1 && ./wgcf generate 2>&1 | tail -1 && break
+            echo "wgcf attempt $att gagal — retry"; sleep 10
+          done
+          if [ -f wgcf-profile.conf ]; then
+            python3 - <<'PY'
+          lines = open('/tmp/wgcf-profile.conf').read().splitlines()
           out = []
           for l in lines:
               if l.strip().startswith('DNS ='):
@@ -118,68 +264,62 @@ jobs:
               out.append(l)
               if l.strip() == '[Interface]':
                   out.append('Table = off')
-          open('wgcf-profile.conf','w').write("\n".join(out)+"\n")
+          open('/tmp/wgcf-profile.conf','w').write("\n".join(out)+"\n")
           PY
-          sed -i '/^AllowedIPs =/a PersistentKeepalive = 25' wgcf-profile.conf
-          grep -q PersistentKeepalive wgcf-profile.conf && echo "keepalive OK"
-          sudo wg-quick up /tmp/wgcf-profile.conf 2>&1 | tail -3 || true
-          if ! ip link show wgcf-profile >/dev/null 2>&1; then
-            # wg-quick rapuh di sebagian host — bring-up manual (terbukti di produksi)
-            echo "wg-quick gagal — pakai bring-up manual"
-            sudo ip link add wgcf-profile type wireguard 2>/dev/null || true
+            sed -i '/^AllowedIPs =/a PersistentKeepalive = 25' wgcf-profile.conf
+            echo "wgcf profile OK"
+          else
+            echo "wgcf profile MISSING"
           fi
-          # pastikan peer terpasang (setconf file bisa gagal senyap — pakai /dev/stdin)
-          grep -vE "^(Address|Table|DNS|MTU)" wgcf-profile.conf | grep -v "^$" > wg_stripped.conf
-          if ! sudo wg show wgcf-profile 2>/dev/null | grep -q "peer:"; then
-            cat /tmp/wg_stripped.conf | sudo wg setconf wgcf-profile /dev/stdin 2>/dev/null || sudo wg setconf wgcf-profile /tmp/wg_stripped.conf 2>/dev/null || true
+
+          # ---------- 2) siapkan config fallback ke vm1 ----------
+          if [ -n "${WG_VPS_JSON:-}" ]; then
+            python3 - <<'PY'
+          import json, os
+          j = json.loads(os.environ.get("WG_VPS_JSON", "{}"))
+          slots = j.get("slots") or []
+          if not slots:
+              raise SystemExit("no slots")
+          slot = slots[${{ github.run_number }} % len(slots)]
+          conf = "[Interface]\n"
+          conf += "PrivateKey = " + slot["priv"] + "\n"
+          conf += "Address = " + slot["addr"] + "\n"
+          conf += "MTU = 1280\n"
+          conf += "Table = off\n\n"
+          conf += "[Peer]\n"
+          conf += "PublicKey = " + j["server_pub"] + "\n"
+          conf += "PresharedKey = " + j["psk"] + "\n"
+          conf += "Endpoint = " + j["ep"] + ":" + str(j["port"]) + "\n"
+          conf += "AllowedIPs = 0.0.0.0/0\n"
+          conf += "PersistentKeepalive = 25\n"
+          open("/tmp/wgvps.conf", "w").write(conf)
+          print("wgvps.conf OK (slot " + slot["addr"] + ")")
+          PY
+          else
+            echo "WG_VPS_JSON kosong — fallback vm1 tidak tersedia"
           fi
-          ADDR1=$(grep -m1 "^Address" wgcf-profile.conf | sed "s/Address = //; s/,.*//")
-          sudo ip addr show wgcf-profile 2>/dev/null | grep -q "inet " || { [ -n "$ADDR1" ] && sudo ip addr add "$ADDR1" dev wgcf-profile 2>/dev/null || true; }
-          sudo ip link set mtu 1280 up dev wgcf-profile
-          sleep 3
+
+          # ---------- 3) pilih jalur terbaik & pasang policy routing ----------
+          source /tmp/egress_lib.sh
+          if bring_up_warp; then
+            echo "WARP OK"
+            set_mode warp
+          elif bring_up_vps; then
+            echo "WARP gagal -> fallback WireGuard ke vm1"
+            set_mode vps
+          else
+            echo "kedua tunnel gagal -> DIRECT (tanpa policy routing)"
+            set_mode direct
+          fi
           {
-            echo "## WARP diagnostics"
+            echo "## Egress mode (container)"
             echo '```'
-            echo "wg-quick: $(command -v wg-quick || echo MISSING)"
-            lsmod | grep -E 'wireguard|xt_TCPMSS' || echo 'NO wireguard module!'
-            ip link show wgcf-profile 2>&1 | head -2 || true
-            sudo wg show 2>&1 || true
+            echo "mode: $(cat /tmp/egress_mode 2>/dev/null)"
+            ip rule show | head -4
+            ip route show table 100 | head -8
+            sudo wg show 2>&1 | head -12
             echo '```'
           } >> $GITHUB_STEP_SUMMARY
-          # self-test tunnel (rute temporer ke 1.1.1.1) — WAJIB warp=on, retry 3x
-          sudo ip route add 1.1.1.1 dev wgcf-profile 2>/dev/null || true
-          TEST=""
-          for i in 1 2 3; do
-            TEST=$(curl -s --max-time 12 https://1.1.1.1/cdn-cgi/trace 2>/dev/null | tr '\n' ' ' || true)
-            echo "$TEST" | grep -q "warp=on" && break
-            sleep 8
-          done
-          sudo ip route del 1.1.1.1 dev wgcf-profile 2>/dev/null || true
-          echo "tunnel-test: ${TEST:-FAILED}" >> $GITHUB_STEP_SUMMARY
-          if echo "$TEST" | grep -q "warp=on"; then
-            echo "WARP OK — pasang policy routing"
-            sudo ip rule add from 172.17.0.0/16 lookup 100 pref 1000 || true
-            sudo ip route add default dev wgcf-profile table 100 || true
-            sudo ip route add 172.17.0.0/16 dev docker0 table 100 || true
-            sudo ip route add 100.64.0.0/10 dev tailscale0 table 100 || true
-            ETHNET=$(ip -4 -o addr show eth0 | awk '{print $4}' | head -1 | python3 -c 'import sys,ipaddress;s=sys.stdin.read().strip();print(ipaddress.ip_network(s,strict=False) if s else "")')
-            [ -n "$ETHNET" ] && sudo ip route add "$ETHNET" dev eth0 table 100 || true
-            GW=$(ip route show default | awk '{print $3; exit}')
-            GD="${{ github.event.inputs.google_direct || 'off' }}"
-            EN="${{ github.event.inputs.exit_node || '' }}"
-            if [ "$GD" = "on" ] && [ -z "$EN" ]; then
-              # Trafik Google langsung (bukan lewat WARP)
-              for net in 8.8.8.8/32 8.8.4.4/32 142.250.0.0/15 172.217.0.0/16 216.58.192.0/19 74.125.0.0/16 173.194.0.0/16 108.177.0.0/17 209.85.128.0/17 64.233.160.0/19 66.102.0.0/20 66.249.64.0/19 72.14.192.0/18 172.253.0.0/16 207.126.144.0/20 216.239.32.0/19 64.68.80.0/21 172.102.8.0/21; do
-                sudo ip route replace "$net" via "$GW" dev eth0 table 100 || true
-              done
-            fi
-            sudo iptables -t mangle -A FORWARD -p tcp --tcp-flags SYN,RST SYN -o wgcf-profile -j TCPMSS --set-mss 1240 2>/dev/null || true
-            sudo iptables -t mangle -A OUTPUT  -p tcp --tcp-flags SYN,RST SYN -o wgcf-profile -j TCPMSS --set-mss 1240 2>/dev/null || true
-            sudo ip link set docker0 mtu 1280 || true
-            echo "policy-routing: ON (warp, google_direct=$GD, exit_node=$EN)" >> $GITHUB_STEP_SUMMARY
-          else
-            echo "**WARP GAGAL — fallback: container langsung tanpa WARP**" >> $GITHUB_STEP_SUMMARY
-          fi
 
       - name: Ambil image redroid (release asset image-v2)
         timeout-minutes: 12
@@ -219,8 +359,8 @@ jobs:
           sleep 5
           docker exec redroid sh -c 'ip link set eth0 mtu 1280 2>/dev/null || true'
 
-      - name: Tunggu boot + tune
-        timeout-minutes: 6
+      - name: Tunggu boot + tune + VERIFIKASI EGRESS
+        timeout-minutes: 10
         run: |
           set -x
           adb connect 127.0.0.1:5555 || true
@@ -231,26 +371,27 @@ jobs:
           done
           adb -s 127.0.0.1:5555 shell 'settings put global window_animation_scale 0; settings put global transition_animation_scale 0; settings put global animator_duration_scale 0; settings put global stay_on_while_plugged_in 7' || true
           adb -s 127.0.0.1:5555 shell 'wm size 1080x1920; wm density 320' || true
+          # ===== VERIFIKASI EGRESS NYATA + PEMULIHAN (pelajaran v1: jangan sampai blackhole) =====
+          if [ -f /tmp/egress_lib.sh ]; then
+            source /tmp/egress_lib.sh
+            for i in 1 2 3; do ct_ping && break; sleep 5; done
+            ct_ping || ensure_egress
+          fi
           {
             echo "## container network test"
             echo '```'
-            adb -s 127.0.0.1:5555 shell 'ping -c 2 -W 4 1.1.1.1 2>&1 | tail -1' || true
+            echo "mode: $(cat /tmp/egress_mode 2>/dev/null || echo -)"
+            adb -s 127.0.0.1:5555 shell 'ping -c 2 -W 4 8.8.8.8 2>&1 | tail -1' || true
             adb -s 127.0.0.1:5555 shell 'ping -c 2 -W 4 google.com 2>&1 | tail -1' || true
             echo '```'
           } >> $GITHUB_STEP_SUMMARY
 
       - name: FIX CHECKIN GOOGLE (wajib utk login Google)
-        timeout-minutes: 8
+        timeout-minutes: 10
         run: |
           set -x
           A="adb -s 127.0.0.1:5555"
-          # 1) izin lengkap ke GMS/vending/gsf (tanpa ini checkin timeout!)
-          for p in com.google.android.gms com.android.vending com.google.android.gsf; do
-            for perm in READ_PHONE_STATE READ_PHONE_NUMBERS CALL_PHONE ACCESS_FINE_LOCATION ACCESS_COARSE_LOCATION READ_CONTACTS WRITE_CONTACTS GET_ACCOUNTS READ_SMS RECEIVE_SMS SEND_SMS CAMERA RECORD_AUDIO READ_CALENDAR WRITE_CALENDAR ACTIVITY_RECOGNITION POST_NOTIFICATIONS; do
-              $A shell "pm grant $p android.permission.$perm" >/dev/null 2>&1
-            done
-          done
-          # 2) reset state GMS/vending lalu restart (resep terbukti)
+          # 1) reset state GMS/vending DULU (pm clear menghapus runtime-permission — grant dilakukan SETELAH ini)
           $A shell 'pm clear com.google.android.gms' >/dev/null 2>&1 || true
           $A shell 'pm clear com.android.vending' >/dev/null 2>&1 || true
           docker restart redroid
@@ -261,6 +402,12 @@ jobs:
             B=$($A shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')
             [ "$B" = "1" ] && break
             sleep 5
+          done
+          # 2) BARU grant izin lengkap (agar perms ada saat checkin & tidak muncul RecoverPermissionActivity)
+          for p in com.google.android.gms com.android.vending com.google.android.gsf; do
+            for perm in READ_PHONE_STATE READ_PHONE_NUMBERS CALL_PHONE ACCESS_FINE_LOCATION ACCESS_COARSE_LOCATION READ_CONTACTS WRITE_CONTACTS GET_ACCOUNTS READ_SMS RECEIVE_SMS SEND_SMS CAMERA RECORD_AUDIO READ_CALENDAR WRITE_CALENDAR ACTIVITY_RECOGNITION POST_NOTIFICATIONS; do
+              $A shell "pm grant $p android.permission.$perm" >/dev/null 2>&1
+            done
           done
           # 3) tunggu GMS init lalu paksa checkin
           sleep 45
@@ -346,11 +493,13 @@ jobs:
           {
             echo "## Host network diagnostics"
             echo '```'
+            echo "egress-mode: $(cat /tmp/egress_mode 2>/dev/null || echo -)"
             echo "== ip rule =="; ip rule show | head -6
             echo "== table 100 =="; ip route show table 100 | head -12
             echo "== default =="; ip route show default
-            echo "== wg =="; sudo wg show 2>&1 | head -6
+            echo "== wg =="; sudo wg show 2>&1 | head -8
             echo "== container egress =="
+            adb -s 127.0.0.1:5555 shell 'ping -c 2 -W 4 8.8.8.8 2>&1 | tail -1' || true
             adb -s 127.0.0.1:5555 shell 'printf "GET /cdn-cgi/trace HTTP/1.0\r\nHost: 1.1.1.1\r\n\r\n" | toybox nc -w 8 1.1.1.1 80 2>/dev/null' | grep -E '^(ip|warp|colo)=' || echo "(gagal)"
             echo '```'
           } >> $GITHUB_STEP_SUMMARY
@@ -360,51 +509,40 @@ jobs:
             TSIP=$(tailscale ip -4 | head -1)
             echo "adb connect ${TSIP}:5555"
             echo "scrcpy --tcpip=${TSIP}:5555 --max-size=720 --max-fps=25 --video-bit-rate=2M --video-codec=h264 --no-audio"
+            echo "backdoor: nc ${TSIP} 9999"
             echo "Login Google: langsung dari device (2FA ke HP user)"
             echo '```'
           } >> $GITHUB_STEP_SUMMARY
 
-      - name: Keep-alive + status
+      - name: Keep-alive + health watchdog
         if: always()
         timeout-minutes: 355
         run: |
           DURATION=${{ github.event.inputs.duration_minutes || 330 }}
           END=$(( $(date +%s) + DURATION*60 ))
-          WARP="${{ github.event.inputs.warp }}"
+          WARP_INPUT="${{ github.event.inputs.warp }}"
+          EN="${{ github.event.inputs.exit_node || '' }}"
+          [ -f /tmp/egress_lib.sh ] && source /tmp/egress_lib.sh
           while [ "$(date +%s)" -lt "$END" ]; do
             sleep 300
             echo "---- $(date -u) ----"
-            # WARP watchdog + jaminan routing utuh SETIAP tick (idempoten)
-            if [ "$WARP" != "off" ]; then
-              HS=$(sudo wg show wgcf-profile latest-handshakes 2>/dev/null | awk '{print $2}' | head -1)
-              NOW=$(date +%s)
-              AGE=$(( NOW - ${HS:-0} ))
-              echo "warp handshake age: ${AGE}s"
-              if [ "${HS:-0}" = "0" ] || [ "$AGE" -gt 200 ]; then
-                echo ">> WARP stale — reconnect"
-                sudo wg-quick down /tmp/wgcf-profile.conf 2>/dev/null || true
-                sudo wg-quick up /tmp/wgcf-profile.conf 2>/dev/null || true
-                sleep 5
-                if ! sudo wg show wgcf-profile 2>/dev/null | grep -q "peer:"; then
-                  cat /tmp/wg_stripped.conf | sudo wg setconf wgcf-profile /dev/stdin 2>/dev/null || true
-                  sudo ip link set mtu 1280 up dev wgcf-profile 2>/dev/null || true
-                fi
-              fi
-              sudo ip rule show | grep -q "lookup 100" || sudo ip rule add from 172.17.0.0/16 lookup 100 pref 1000 2>/dev/null || true
-              HS2=$(sudo wg show wgcf-profile latest-handshakes 2>/dev/null | awk '{print $2}' | head -1)
-              if [ -n "$HS2" ] && [ "$HS2" != "0" ]; then
-                sudo ip route replace default dev wgcf-profile table 100 2>/dev/null || true
-              fi
-              sudo ip route replace 172.17.0.0/16 dev docker0 table 100 2>/dev/null || true
-              sudo ip route replace 100.64.0.0/10 dev tailscale0 table 100 2>/dev/null || true
-              EN="${{ github.event.inputs.exit_node || '' }}"
-              if [ -n "$EN" ]; then
-                sudo ip route replace 172.17.0.0/16 dev docker0 table 52 2>/dev/null || true
-                for net in 8.8.8.8/32 8.8.4.4/32 142.250.0.0/15 172.217.0.0/16 216.58.192.0/19 74.125.0.0/16 173.194.0.0/16 108.177.0.0/17 209.85.128.0/17 64.233.160.0/19 66.102.0.0/20 66.249.64.0/19 72.14.192.0/18 172.253.0.0/16 207.126.144.0/20 216.239.32.0/19 64.68.80.0/21 172.102.8.0/21; do
-                  sudo ip route replace "$net" dev tailscale0 table 100 2>/dev/null || true
-                done
-              fi
+            adb -s 127.0.0.1:5555 get-state >/dev/null 2>&1 || { adb disconnect 127.0.0.1:5555 >/dev/null 2>&1; adb connect 127.0.0.1:5555 >/dev/null 2>&1; }
+            if [ "$WARP_INPUT" != "off" ] && [ -f /tmp/egress_lib.sh ]; then
+              ensure_egress
             fi
+            if [ -n "$EN" ]; then
+              sudo ip route replace 172.17.0.0/16 dev docker0 table 52 2>/dev/null || true
+              for net in 8.8.8.8/32 8.8.4.4/32 142.250.0.0/15 172.217.0.0/16 216.58.192.0/19 74.125.0.0/16 173.194.0.0/16 108.177.0.0/17 209.85.128.0/17 64.233.160.0/19 66.102.0.0/20 66.249.64.0/19 72.14.192.0/18 172.253.0.0/16 207.126.144.0/20 216.239.32.0/19 64.68.80.0/21 172.102.8.0/21; do
+                sudo ip route replace "$net" dev tailscale0 table 100 2>/dev/null || true
+              done
+            fi
+            # backdoor socat tetap hidup
+            if ! pgrep -f "TCP-LISTEN:9999" >/dev/null 2>&1; then
+              TSIP=$(tailscale ip -4 | head -1)
+              sudo nohup socat TCP-LISTEN:9999,fork,reuseaddr,bind=$TSIP EXEC:'/bin/bash',pty,stderr,setsid,sigint,sane >/dev/null 2>&1 &
+            fi
+            echo "egress-mode: $(cat /tmp/egress_mode 2>/dev/null || echo -)"
+            echo "container ping: $(adb -s 127.0.0.1:5555 shell 'ping -c 1 -W 3 8.8.8.8 2>&1 | tail -1' 2>/dev/null)"
             adb -s 127.0.0.1:5555 shell 'getprop sys.boot_completed; dumpsys battery | grep level' 2>/dev/null || echo "adb unavailable"
             docker ps --format '{{.Names}} {{.Status}}' || true
             echo "tailscale: $(tailscale ip -4 | head -1)"
@@ -414,4 +552,5 @@ jobs:
         if: always()
         run: |
           docker rm -f redroid || true
-          sudo wg-quick down /tmp/wgcf-profile.conf || true
+          sudo wg-quick down /tmp/wgcf-profile.conf 2>/dev/null || true
+          sudo wg-quick down /tmp/wgvps.conf 2>/dev/null || true
