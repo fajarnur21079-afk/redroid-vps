@@ -1,6 +1,6 @@
 name: redroid-vps
 
-# Redroid (Android in Docker) sebagai PENGGANTI VPS — v7:
+# Redroid (Android in Docker) sebagai PENGGANTI VPS — v8:
 #  - Egress container: PILIH OTOMATIS dengan TES PING NYATA dari container:
 #      WARP (runner) -> VPS vm1 (keluar lewat WARP vm1, terbukti utk TokenRun) -> direct
 #  - PENTING: di runner Azure ini, egress FORWARD langsung via eth0 DROP (direct mati utk container);
@@ -118,6 +118,9 @@ jobs:
         run: |
           set -ux
           cd /tmp
+          # WAJIB: paket wireguard-tools membuat /etc/wireguard mode 700 → runner tak bisa
+          # stat file di dalamnya → semua check [ -f ] gagal. Paksa 755!
+          sudo mkdir -p /etc/wireguard && sudo chmod 755 /etc/wireguard
 
           # ---------- 0) pustaka egress (dipakai step boot & watchdog) ----------
           cat > /tmp/egress_lib.sh <<'LIB'
@@ -142,7 +145,7 @@ jobs:
             docker exec redroid sh -c 'ping -c 1 -W 3 8.8.8.8 2>/dev/null | grep -q "1 received"' 2>/dev/null
           }
           ct_tcp() {
-            docker exec redroid sh -c 'echo | toybox nc -w 6 1.1.1.1 443 >/dev/null 2>&1' 2>/dev/null
+            docker exec redroid sh -c 'printf "GET /cdn-cgi/trace HTTP/1.0\r\nHost: 1.1.1.1\r\n\r\n" | toybox nc -w 10 1.1.1.1 80 2>/dev/null | grep -q "warp="' 2>/dev/null
           }
           ct_ok() { ct_ping_adb || ct_ping_docker || ct_tcp; }
 
@@ -152,6 +155,7 @@ jobs:
           while true; do
             ip rule show 2>/dev/null | grep -q "172.17.0.0/16 lookup 100" || ip rule add from 172.17.0.0/16 lookup 100 pref 1000 2>/dev/null
             ip route replace 172.17.0.0/16 dev docker0 table 100 2>/dev/null
+            chmod 755 /etc/wireguard 2>/dev/null
             ln -sf /etc/wireguard/wgcf-profile.conf /tmp/wgcf-profile.conf 2>/dev/null
             ln -sf /etc/wireguard/wgvps.conf /tmp/wgvps.conf 2>/dev/null
             sleep 60
@@ -259,7 +263,7 @@ jobs:
             [ -x /tmp/sing-box ] || return 1
             [ -f /tmp/singbox-socks.json ] || return 1
             if ! pgrep -f "singbox-socks.json" >/dev/null 2>&1; then
-              nohup /tmp/sing-box run -c /tmp/singbox-socks.json >/tmp/singbox-socks.log 2>&1 &
+              sudo nohup /tmp/sing-box run -c /tmp/singbox-socks.json >/tmp/singbox-socks.log 2>&1 &
               disown 2>/dev/null || true
             fi
             local i
@@ -358,6 +362,7 @@ jobs:
           PY
             sed -i '/^AllowedIPs =/a PersistentKeepalive = 25' wgcf-profile.conf
             sudo install -m600 /tmp/wgcf-profile.conf /etc/wireguard/wgcf-profile.conf
+            sudo chmod 755 /etc/wireguard
             sudo ln -sf /etc/wireguard/wgcf-profile.conf /tmp/wgcf-profile.conf
             echo "wgcf profile OK -> /etc/wireguard/wgcf-profile.conf"
           else
@@ -388,6 +393,7 @@ jobs:
           print("wgvps.conf OK (slot " + slot["addr"] + ")")
           PY
             sudo install -m600 /tmp/wgvps.conf /etc/wireguard/wgvps.conf
+            sudo chmod 755 /etc/wireguard
             sudo ln -sf /etc/wireguard/wgvps.conf /tmp/wgvps.conf
           else
             echo "WG_VPS_JSON kosong — fallback vm1 tidak tersedia"
