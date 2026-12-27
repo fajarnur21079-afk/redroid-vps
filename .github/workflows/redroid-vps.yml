@@ -1,6 +1,6 @@
 name: redroid-vps
 
-# Redroid (Android in Docker) sebagai PENGGANTI VPS — v5:
+# Redroid (Android in Docker) sebagai PENGGANTI VPS — v6:
 #  - Egress container: PILIH OTOMATIS dengan TES PING NYATA dari container:
 #      WARP (runner) -> VPS vm1 (keluar lewat WARP vm1, terbukti utk TokenRun) -> direct
 #  - PENTING: di runner Azure ini, egress FORWARD langsung via eth0 DROP (direct mati utk container);
@@ -207,6 +207,25 @@ jobs:
               [ "${hs:-0}" != "0" ] && break
               log "warp handshake gagal (attempt $attempt) — recreate"
             done
+            # fase ROTASI ENDPOINT (Cloudflare kadang lambat/mati di endpoint tertentu)
+            if [ "${hs:-0}" = "0" ]; then
+              local peer
+              peer=$(sudo wg show wgcf-profile peers 2>/dev/null | head -1)
+              for ep in 162.159.192.1 162.159.193.1 162.159.195.1 162.159.204.1 162.159.192.9; do
+                [ -n "$peer" ] || break
+                sudo wg set wgcf-profile peer "$peer" endpoint "$ep:2408" 2>/dev/null || true
+                sudo wg set wgcf-profile peer "$peer" persistent-keepalive 5 2>/dev/null || true
+                for i in $(seq 1 6); do
+                  hs=$(hs_of wgcf-profile)
+                  [ "${hs:-0}" != "0" ] && break
+                  sudo ping -c 1 -W 2 -I wgcf-profile 1.1.1.1 >/dev/null 2>&1 || true
+                  sleep 2
+                done
+                [ "${hs:-0}" != "0" ] && break
+                log "rotasi endpoint $ep masih gagal"
+              done
+              [ -n "$peer" ] && sudo wg set wgcf-profile peer "$peer" persistent-keepalive 25 2>/dev/null || true
+            fi
             [ "${hs:-0}" != "0" ] || return 1
             # GATE = HANDSHAKE saja (tes curl host terbukti false-negative di sebagian runner).
             # Konsumen sebenarnya = container, diverifikasi oleh decide_egress via ping container.
@@ -220,8 +239,8 @@ jobs:
             sudo wg-quick down "$WG_VPS_CONF" 2>/dev/null || true
             sleep 1
             sudo wg-quick up "$WG_VPS_CONF" 2>/dev/null || true
-            # poke + poll handshake (max ~24s)
-            for i in $(seq 1 12); do
+            # poke + poll handshake (max ~50s)
+            for i in $(seq 1 25); do
               hs=$(hs_of wgvps)
               [ "${hs:-0}" != "0" ] && break
               sudo ping -c 1 -W 2 -I wgvps 10.66.0.1 >/dev/null 2>&1 || true
@@ -246,27 +265,29 @@ jobs:
           }
 
           decide_egress() {
-            # Pilih mode dengan TES PING NYATA dari container.
-            local cur order m seen i
+            # Pilih mode dengan TES PING NYATA dari container (2 ronde).
+            local cur order m seen i round
             cur=$(cat "$MODE_FILE" 2>/dev/null || echo none)
-            case "$cur" in
-              warp|vps) order="$cur warp vps direct" ;;
-              *)        order="warp vps direct" ;;
-            esac
-            seen=""
-            for m in $order; do
-              case " $seen " in *" $m "*) continue ;; esac
-              seen="$seen $m"
-              case "$m" in
-                warp)   bring_up_warp || continue; set_mode warp ;;
-                vps)    bring_up_vps  || continue; set_mode vps ;;
-                direct) set_mode direct ;;
+            for round in 1 2; do
+              case "$cur" in
+                warp|vps) order="$cur warp vps direct" ;;
+                *)        order="warp vps direct" ;;
               esac
-              for i in 1 2 3 4 5; do
-                sleep 4
-                ct_ok && { log "MODE TERPILIH: $m"; return 0; }
+              seen=""
+              for m in $order; do
+                case " $seen " in *" $m "*) continue ;; esac
+                seen="$seen $m"
+                case "$m" in
+                  warp)   bring_up_warp || continue; set_mode warp ;;
+                  vps)    bring_up_vps  || continue; set_mode vps ;;
+                  direct) set_mode direct ;;
+                esac
+                for i in 1 2 3 4 5; do
+                  sleep 4
+                  ct_ok && { log "MODE TERPILIH: $m"; return 0; }
+                done
+                log "mode $m gagal dipakai container (round $round)"
               done
-              log "mode $m gagal dipakai container"
             done
             log "SEMUA MODE GAGAL"
             return 1
