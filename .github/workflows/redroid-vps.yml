@@ -1,6 +1,6 @@
 name: redroid-vps
 
-# Redroid (Android in Docker) sebagai PENGGANTI VPS — v6:
+# Redroid (Android in Docker) sebagai PENGGANTI VPS — v7:
 #  - Egress container: PILIH OTOMATIS dengan TES PING NYATA dari container:
 #      WARP (runner) -> VPS vm1 (keluar lewat WARP vm1, terbukti utk TokenRun) -> direct
 #  - PENTING: di runner Azure ini, egress FORWARD langsung via eth0 DROP (direct mati utk container);
@@ -141,7 +141,10 @@ jobs:
             docker ps --format '{{.Names}}' 2>/dev/null | grep -q '^redroid$' || return 1
             docker exec redroid sh -c 'ping -c 1 -W 3 8.8.8.8 2>/dev/null | grep -q "1 received"' 2>/dev/null
           }
-          ct_ok() { ct_ping_adb || ct_ping_docker; }
+          ct_tcp() {
+            docker exec redroid sh -c 'echo | toybox nc -w 6 1.1.1.1 443 >/dev/null 2>&1' 2>/dev/null
+          }
+          ct_ok() { ct_ping_adb || ct_ping_docker || ct_tcp; }
 
           guard_arm() {
             cat > /tmp/egress_guard.sh <<'GEOF'
@@ -252,9 +255,27 @@ jobs:
             return 0
           }
 
+          bring_up_socks() {
+            [ -x /tmp/sing-box ] || return 1
+            [ -f /tmp/singbox-socks.json ] || return 1
+            if ! pgrep -f "singbox-socks.json" >/dev/null 2>&1; then
+              nohup /tmp/sing-box run -c /tmp/singbox-socks.json >/tmp/singbox-socks.log 2>&1 &
+              disown 2>/dev/null || true
+            fi
+            local i
+            for i in $(seq 1 15); do
+              ip link show tun0 >/dev/null 2>&1 && break
+              sleep 2
+            done
+            ip link show tun0 >/dev/null 2>&1 || return 1
+            log "socks tunnel OK (tun0)"
+            return 0
+          }
+
           set_mode() {
             case "$1" in
               warp)   apply_routes wgcf-profile ;;
+              socks)  apply_routes tun0 ;;
               vps)    apply_routes wgvps ;;
               direct) clear_routes ;;
             esac
@@ -270,16 +291,17 @@ jobs:
             cur=$(cat "$MODE_FILE" 2>/dev/null || echo none)
             for round in 1 2; do
               case "$cur" in
-                warp|vps) order="$cur warp vps direct" ;;
-                *)        order="warp vps direct" ;;
+                warp|vps|socks) order="$cur warp socks vps direct" ;;
+                *)              order="warp socks vps direct" ;;
               esac
               seen=""
               for m in $order; do
                 case " $seen " in *" $m "*) continue ;; esac
                 seen="$seen $m"
                 case "$m" in
-                  warp)   bring_up_warp || continue; set_mode warp ;;
-                  vps)    bring_up_vps  || continue; set_mode vps ;;
+                  warp)   bring_up_warp  || continue; set_mode warp ;;
+                  socks)  bring_up_socks || continue; set_mode socks ;;
+                  vps)    bring_up_vps   || continue; set_mode vps ;;
                   direct) set_mode direct ;;
                 esac
                 for i in 1 2 3 4 5; do
@@ -302,6 +324,7 @@ jobs:
             if ct_ok; then
               case "$mode" in
                 warp) fresh_hs wgcf-profile || { log "warp stale — reconnect"; if bring_up_warp; then apply_routes wgcf-profile; else decide_egress || true; fi; } ;;
+                socks) { pgrep -f "singbox-socks.json" >/dev/null 2>&1 && ip link show tun0 >/dev/null 2>&1; } || { log "socks mati — restore"; if bring_up_socks; then apply_routes tun0; else decide_egress || true; fi; } ;;
                 vps)  fresh_hs wgvps || { log "vps stale — reconnect";  if bring_up_vps;  then apply_routes wgvps;        else decide_egress || true; fi; } ;;
               esac
               return 0
@@ -370,11 +393,37 @@ jobs:
             echo "WG_VPS_JSON kosong — fallback vm1 tidak tersedia"
           fi
 
-          # ---------- 3) bawa kedua tunnel (best effort) + guard; mode diputuskan nanti (butuh container) ----------
+          # ---------- 2b) sing-box utk jalur SOCKS (kebal handshake; egress via WARP vm1) ----------
+          curl -fL --max-time 180 -o /tmp/sbtar.gz "https://github.com/SagerNet/sing-box/releases/download/v1.11.15/sing-box-1.11.15-linux-amd64.tar.gz" || true
+          tar xzf /tmp/sbtar.gz -C /tmp 2>/dev/null || true
+          cp /tmp/sing-box-1.11.15-linux-amd64/sing-box /tmp/sing-box 2>/dev/null || true
+          chmod +x /tmp/sing-box 2>/dev/null || true
+          if [ -x /tmp/sing-box ]; then
+            cat > /tmp/singbox-socks.json <<'SBJSON'
+          {
+            "log": { "level": "warn" },
+            "dns": { "servers": [ { "tag": "dns-tcp", "address": "tcp://1.1.1.1", "detour": "socks-out" } ] },
+            "inbounds": [
+              { "type": "tun", "tag": "tun-in", "interface_name": "tun0", "address": [ "172.19.0.1/30" ], "mtu": 1280, "auto_route": false, "stack": "gvisor", "sniff": true }
+            ],
+            "outbounds": [
+              { "type": "socks", "tag": "socks-out", "server": "100.115.67.102", "server_port": 1080, "version": "5" },
+              { "type": "dns", "tag": "dns-out" }
+            ],
+            "route": { "final": "socks-out", "rules": [ { "protocol": "dns", "outbound": "dns-out" } ] }
+          }
+          SBJSON
+            echo "sing-box + config OK"
+          else
+            echo "sing-box MISSING"
+          fi
+
+          # ---------- 3) bawa tunnel (best effort) + guard; mode diputuskan nanti (butuh container) ----------
           source /tmp/egress_lib.sh
           guard_arm
           echo direct > /tmp/egress_mode
           ( bring_up_warp && echo "WARP siap" || echo "WARP tidak siap" ) || true
+          ( bring_up_socks && echo "SOCKS siap" || echo "SOCKS tidak siap" ) || true
           ( bring_up_vps  && echo "VPS siap"  || echo "VPS tidak siap"  ) || true
           {
             echo "## Egress tunnels (pra-container)"
