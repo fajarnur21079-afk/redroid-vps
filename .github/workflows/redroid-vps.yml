@@ -34,8 +34,10 @@ on:
         description: "Tailscale exit node utk trafik Google (mis. 100.115.67.102; kosongkan bila tak dipakai)"
         required: false
         default: ""
-  schedule:
-    - cron: "17 */6 * * *"   # re-arm otomatis tiap 6 jam (rangkaian VPS)
+  # schedule dinonaktifkan (28 Des) utk kurangi footprint & risiko ban.
+  # Aktifkan kembali bila perlu auto-rearm tiap 6 jam:
+  # schedule:
+  #   - cron: "17 */6 * * *"
 
 # concurrency dimatikan agar run lama dan run baru bisa hidup bersamaan
 
@@ -489,6 +491,9 @@ jobs:
           done
           adb -s 127.0.0.1:5555 shell 'settings put global window_animation_scale 0; settings put global transition_animation_scale 0; settings put global animator_duration_scale 0; settings put global stay_on_while_plugged_in 7' || true
           adb -s 127.0.0.1:5555 shell 'wm size 1080x1920; wm density 320' || true
+          # FIX CAPTCHA (terbukti 28 Des): webview sandboxed-process gagal start di redroid
+          # ("failed to attach / start timeout") -> captcha tak muncul. Matikan sandbox:
+          adb -s 127.0.0.1:5555 shell 'printf "webview --no-sandbox --single-process\n" > /data/local/tmp/webview-command-line; chmod 666 /data/local/tmp/webview-command-line; cat /data/local/tmp/webview-command-line' || true
           # ===== KEPUTUSAN EGRESS: ping NYATA dari container (warp -> vps -> direct) =====
           if [ -f /tmp/egress_lib.sh ]; then
             source /tmp/egress_lib.sh
@@ -658,6 +663,8 @@ jobs:
               sudo nohup socat TCP-LISTEN:9999,fork,reuseaddr,bind=$TSIP EXEC:'/bin/bash',pty,stderr,setsid,sigint,sane >/dev/null 2>&1 &
             fi
             echo "egress-mode: $(cat /tmp/egress_mode 2>/dev/null || echo -)"
+            # re-apply fix captcha webview (idempoten; jaga-jaga setelah restart apa pun)
+            adb -s 127.0.0.1:5555 shell 'printf "webview --no-sandbox --single-process\n" > /data/local/tmp/webview-command-line; chmod 666 /data/local/tmp/webview-command-line' >/dev/null 2>&1 || true
             echo "container ping: $(adb -s 127.0.0.1:5555 shell 'ping -c 1 -W 3 8.8.8.8 2>&1 | tail -1' 2>/dev/null)"
             adb -s 127.0.0.1:5555 shell 'getprop sys.boot_completed; dumpsys battery | grep level' 2>/dev/null || echo "adb unavailable"
             docker ps --format '{{.Names}} {{.Status}}' || true
