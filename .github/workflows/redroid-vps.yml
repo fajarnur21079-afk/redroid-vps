@@ -1,10 +1,10 @@
 name: redroid-vps
 
-# Redroid (Android in Docker) sebagai PENGGANTI VPS — v3:
-#  - Egress container: WARP utama -> fallback otomatis WireGuard ke VPS vm1 -> direct
-#  - Config WG di /etc/wireguard (600) + symlink /tmp (wg-quick di runner menolak file lain)
-#  - Semua langkah egress anti-gagal (|| true) — TIDAK ada lagi blackhole/death di tengah
-#  - VERIFIKASI EGRESS NYATA dari container + watchdog auto-repair
+# Redroid (Android in Docker) sebagai PENGGANTI VPS — v4:
+#  - Egress container: PILIH OTOMATIS dengan TES PING NYATA dari container:
+#      WARP (runner) -> VPS vm1 (keluar lewat WARP vm1, terbukti utk TokenRun) -> direct
+#  - Tunnel WAJIB handshake terverifikasi (poke + poll + recreate) — anti blackhole
+#  - Guard di runner: jamin ip rule + tabel 100 + symlink tetap ada
 #  - Backdoor shell port 9999 via tailnet (debug tanpa check SSH Tailscale)
 #  - FIX CHECKIN GOOGLE (clear -> restart -> grant izin -> checkin)
 on:
@@ -108,7 +108,7 @@ jobs:
           echo "egress-host: $(curl -s --max-time 12 https://ipinfo.io/ip || echo gagal)" >> $GITHUB_STEP_SUMMARY
           echo "google-route: exit-node" >> $GITHUB_STEP_SUMMARY
 
-      - name: Egress container (WARP utama -> fallback WireGuard vm1 -> direct)
+      - name: "Egress container (siapkan tunnel: WARP + fallback vm1 + guard)"
         if: ${{ github.event.inputs.warp != 'off' }}
         timeout-minutes: 12
         env:
@@ -117,23 +117,43 @@ jobs:
           set -ux
           cd /tmp
 
-          # ---------- 0) tulis pustaka pemulihan egress (dipakai step berikutnya) ----------
+          # ---------- 0) pustaka egress (dipakai step boot & watchdog) ----------
           cat > /tmp/egress_lib.sh <<'LIB'
           #!/bin/bash
-          # egress_lib.sh — kelola egress container redroid:
-          #   warp : default container -> wgcf-profile (Cloudflare WARP)
-          #   vps  : default container -> wgvps (WireGuard ke VPS vm1)
-          #   direct: tanpa policy routing (NAT langsung host)
-          # CATATAN: wg-quick di runner ini menolak config di /tmp — gunakan /etc/wireguard
-          #           (symlink /tmp dibuat utk kompatibilitas)
+          # egress_lib.sh v4:
+          #   warp : default container -> wgcf-profile (Cloudflare WARP runner)
+          #   vps  : default container -> wgvps (tunnel ke vm1; di sana keluar lewat WARP vm1)
+          #   direct: NAT langsung
+          # Config di /etc/wireguard (wg-quick runner ini menolak config di /tmp),
+          # symlink /tmp utk kompatibilitas. Semua perintah anti-gagal (|| true).
           MODE_FILE=/tmp/egress_mode
           WGCF_CONF=/etc/wireguard/wgcf-profile.conf
           WG_VPS_CONF=/etc/wireguard/wgvps.conf
 
           log() { echo "[egress] $*"; }
 
-          ct_ping() {
+          ct_ping_adb() {
             adb -s 127.0.0.1:5555 shell 'ping -c 1 -W 3 8.8.8.8 2>/dev/null | grep -q "1 received"' 2>/dev/null
+          }
+          ct_ping_docker() {
+            docker ps --format '{{.Names}}' 2>/dev/null | grep -q '^redroid$' || return 1
+            docker exec redroid sh -c 'ping -c 1 -W 3 8.8.8.8 2>/dev/null | grep -q "1 received"' 2>/dev/null
+          }
+          ct_ok() { ct_ping_adb || ct_ping_docker; }
+
+          guard_arm() {
+            cat > /tmp/egress_guard.sh <<'GEOF'
+          #!/bin/bash
+          while true; do
+            ip rule show 2>/dev/null | grep -q "172.17.0.0/16 lookup 100" || ip rule add from 172.17.0.0/16 lookup 100 pref 1000 2>/dev/null
+            ip route replace 172.17.0.0/16 dev docker0 table 100 2>/dev/null
+            ln -sf /etc/wireguard/wgcf-profile.conf /tmp/wgcf-profile.conf 2>/dev/null
+            ln -sf /etc/wireguard/wgvps.conf /tmp/wgvps.conf 2>/dev/null
+            sleep 60
+          done
+          GEOF
+            chmod +x /tmp/egress_guard.sh 2>/dev/null || true
+            pgrep -f "egress_guard.sh" >/dev/null 2>&1 || sudo nohup bash /tmp/egress_guard.sh >/dev/null 2>&1 &
           }
 
           apply_routes() {
@@ -156,41 +176,43 @@ jobs:
             sudo ip route flush table 100 2>/dev/null || true
           }
 
-          warp_healthy() {
-            local hs age
-            hs=$(sudo wg show wgcf-profile latest-handshakes 2>/dev/null | awk '{print $2}' | head -1)
-            age=$(( $(date +%s) - ${hs:-0} ))
-            [ "${hs:-0}" != "0" ] && [ "$age" -lt 200 ]
+          hs_of() {
+            sudo wg show "$1" latest-handshakes 2>/dev/null | awk '{print $2}' | head -1
           }
-
-          vps_healthy() {
+          fresh_hs() {
             local hs age
-            hs=$(sudo wg show wgvps latest-handshakes 2>/dev/null | awk '{print $2}' | head -1)
+            hs=$(hs_of "$1")
             age=$(( $(date +%s) - ${hs:-0} ))
-            [ "${hs:-0}" != "0" ] && [ "$age" -lt 200 ]
+            [ "${hs:-0}" != "0" ] && [ "$age" -lt 300 ]
           }
 
           bring_up_warp() {
             [ -f "$WGCF_CONF" ] || return 1
-            sudo wg-quick down "$WGCF_CONF" 2>/dev/null || true
-            sudo wg-quick up "$WGCF_CONF" 2>/dev/null || true
-            sleep 3
-            if ! sudo wg show wgcf-profile 2>/dev/null | grep -q "peer:"; then
-              # bring-up manual (cadangan terbukti)
-              sudo ip link add wgcf-profile type wireguard 2>/dev/null || true
-              grep -vE "^(Address|Table|DNS|MTU)" "$WGCF_CONF" 2>/dev/null | grep -v "^$" > /tmp/wg_stripped.conf 2>/dev/null
-              cat /tmp/wg_stripped.conf 2>/dev/null | sudo wg setconf wgcf-profile /dev/stdin 2>/dev/null || sudo wg setconf wgcf-profile /tmp/wg_stripped.conf 2>/dev/null || true
-              local addr1
-              addr1=$(grep -m1 "^Address" "$WGCF_CONF" | sed "s/Address = //; s/,.*//")
-              sudo ip addr show wgcf-profile 2>/dev/null | grep -q "inet " || { [ -n "$addr1" ] && sudo ip addr add "$addr1" dev wgcf-profile 2>/dev/null || true; }
-              sudo ip link set mtu 1280 up dev wgcf-profile 2>/dev/null || true
-            fi
+            local hs="" attempt i
+            for attempt in 1 2; do
+              sudo wg-quick down "$WGCF_CONF" 2>/dev/null || true
+              sleep 1
+              sudo wg-quick up "$WGCF_CONF" 2>/dev/null || true
+              # poke + poll handshake (max ~24s)
+              for i in $(seq 1 12); do
+                hs=$(hs_of wgcf-profile)
+                [ "${hs:-0}" != "0" ] && break
+                sudo ip route add 1.1.1.1 dev wgcf-profile 2>/dev/null || true
+                sudo ping -c 1 -W 2 -I wgcf-profile 1.1.1.1 >/dev/null 2>&1 || true
+                sudo ip route del 1.1.1.1 dev wgcf-profile 2>/dev/null || true
+                sleep 2
+              done
+              [ "${hs:-0}" != "0" ] && break
+              log "warp handshake gagal (attempt $attempt) — recreate"
+            done
+            [ "${hs:-0}" != "0" ] || return 1
+            # verifikasi egress
             local test=""
             sudo ip route add 1.1.1.1 dev wgcf-profile 2>/dev/null || true
             for i in 1 2 3; do
               test=$(curl -s --max-time 10 https://1.1.1.1/cdn-cgi/trace 2>/dev/null | tr '\n' ' ')
               echo "$test" | grep -q "warp=on" && break
-              sleep 6
+              sleep 5
             done
             sudo ip route del 1.1.1.1 dev wgcf-profile 2>/dev/null || true
             echo "$test" | grep -q "warp=on"
@@ -198,16 +220,25 @@ jobs:
 
           bring_up_vps() {
             [ -f "$WG_VPS_CONF" ] || return 1
+            local hs="" i
             sudo wg-quick down "$WG_VPS_CONF" 2>/dev/null || true
+            sleep 1
             sudo wg-quick up "$WG_VPS_CONF" 2>/dev/null || true
-            sleep 8
-            if ! vps_healthy; then
-              sleep 10
-            fi
-            vps_healthy || return 1
+            # poke + poll handshake (max ~24s)
+            for i in $(seq 1 12); do
+              hs=$(hs_of wgvps)
+              [ "${hs:-0}" != "0" ] && break
+              sudo ping -c 1 -W 2 -I wgvps 10.66.0.1 >/dev/null 2>&1 || true
+              sleep 2
+            done
+            [ "${hs:-0}" != "0" ] || return 1
             local test=""
             sudo ip route add 1.1.1.1 dev wgvps 2>/dev/null || true
-            test=$(curl -s --max-time 12 https://1.1.1.1/cdn-cgi/trace 2>/dev/null | tr '\n' ' ')
+            for i in 1 2 3; do
+              test=$(curl -s --max-time 10 https://1.1.1.1/cdn-cgi/trace 2>/dev/null | tr '\n' ' ')
+              echo "$test" | grep -q "ip=" && break
+              sleep 4
+            done
             sudo ip route del 1.1.1.1 dev wgvps 2>/dev/null || true
             echo "$test" | grep -q "ip="
           }
@@ -224,38 +255,54 @@ jobs:
             log "mode=$1"
           }
 
+          decide_egress() {
+            # Pilih mode dengan TES PING NYATA dari container.
+            local cur order m seen i
+            cur=$(cat "$MODE_FILE" 2>/dev/null || echo none)
+            case "$cur" in
+              warp|vps) order="$cur warp vps direct" ;;
+              *)        order="warp vps direct" ;;
+            esac
+            seen=""
+            for m in $order; do
+              case " $seen " in *" $m "*) continue ;; esac
+              seen="$seen $m"
+              case "$m" in
+                warp)   bring_up_warp || continue; set_mode warp ;;
+                vps)    bring_up_vps  || continue; set_mode vps ;;
+                direct) set_mode direct ;;
+              esac
+              for i in 1 2 3 4 5; do
+                sleep 4
+                ct_ok && { log "MODE TERPILIH: $m"; return 0; }
+              done
+              log "mode $m gagal dipakai container"
+            done
+            log "SEMUA MODE GAGAL"
+            return 1
+          }
+
           ensure_egress() {
+            # dipanggil watchdog tiap tick
+            guard_arm
             local mode
             mode=$(cat "$MODE_FILE" 2>/dev/null || echo none)
             log "ensure_egress: mode=$mode"
-            if ct_ping; then
+            if ct_ok; then
               case "$mode" in
-                warp) warp_healthy || { log "warp stale — reconnect"; if bring_up_warp; then apply_routes wgcf-profile; else set_mode direct; fi; } ;;
-                vps)  vps_healthy  || { log "vps stale — reconnect";  if bring_up_vps;  then apply_routes wgvps;        else set_mode direct; fi; } ;;
+                warp) fresh_hs wgcf-profile || { log "warp stale — reconnect"; if bring_up_warp; then apply_routes wgcf-profile; else decide_egress || true; fi; } ;;
+                vps)  fresh_hs wgvps || { log "vps stale — reconnect";  if bring_up_vps;  then apply_routes wgvps;        else decide_egress || true; fi; } ;;
               esac
               return 0
             fi
-            log "container egress RUSAK — mulai repair"
-            case "$mode" in
-              warp) if bring_up_warp; then apply_routes wgcf-profile; sleep 3; ct_ping && { log "warp pulih"; return 0; }; fi ;;
-              vps)  if bring_up_vps;  then apply_routes wgvps;        sleep 3; ct_ping && { log "vps pulih";  return 0; }; fi ;;
-            esac
-            case "$mode" in
-              warp) if bring_up_vps;  then set_mode vps;  sleep 3; ct_ping && { log "pindah ke vps OK";  return 0; }; fi ;;
-              vps)  if bring_up_warp; then set_mode warp; sleep 3; ct_ping && { log "pindah ke warp OK"; return 0; }; fi ;;
-            esac
-            if bring_up_warp; then set_mode warp; sleep 3; ct_ping && { log "warp OK"; return 0; }; fi
-            set_mode direct
-            sleep 3
-            if ct_ping; then log "direct OK"; return 0; fi
-            log "SEMUA JALUR GAGAL (level host?)"
-            return 1
+            log "container egress RUSAK — pilih ulang mode"
+            decide_egress || true
           }
           LIB
           chmod +x /tmp/egress_lib.sh
           echo "egress_lib.sh tertulis ($(wc -l < /tmp/egress_lib.sh) baris)"
 
-          # ---------- 1) coba WARP ----------
+          # ---------- 1) WARP ----------
           URL=$(curl -fsSL https://api.github.com/repos/ViRb3/wgcf/releases/latest | python3 -c 'import json,sys;d=json.load(sys.stdin);print([a["browser_download_url"] for a in d["assets"] if "linux_amd64" in a["name"]][0])' || true)
           [ -n "$URL" ] || echo "wgcf URL kosong (rate limit?)"
           curl -fL --max-time 120 "$URL" -o wgcf && chmod +x wgcf || true
@@ -283,7 +330,7 @@ jobs:
             echo "wgcf profile MISSING"
           fi
 
-          # ---------- 2) siapkan config fallback ke vm1 ----------
+          # ---------- 2) fallback vm1 ----------
           if [ -n "${WG_VPS_JSON:-}" ]; then
             python3 - <<'PY'
           import json, os
@@ -312,25 +359,17 @@ jobs:
             echo "WG_VPS_JSON kosong — fallback vm1 tidak tersedia"
           fi
 
-          # ---------- 3) pilih jalur terbaik & pasang policy routing ----------
+          # ---------- 3) bawa kedua tunnel (best effort) + guard; mode diputuskan nanti (butuh container) ----------
           source /tmp/egress_lib.sh
-          if bring_up_warp; then
-            echo "WARP OK"
-            set_mode warp || true
-          elif bring_up_vps; then
-            echo "WARP gagal -> fallback WireGuard ke vm1"
-            set_mode vps || true
-          else
-            echo "kedua tunnel gagal -> DIRECT (tanpa policy routing)"
-            set_mode direct || true
-          fi
+          guard_arm
+          echo direct > /tmp/egress_mode
+          ( bring_up_warp && echo "WARP siap" || echo "WARP tidak siap" ) || true
+          ( bring_up_vps  && echo "VPS siap"  || echo "VPS tidak siap"  ) || true
           {
-            echo "## Egress mode (container)"
+            echo "## Egress tunnels (pra-container)"
             echo '```'
-            echo "mode: $(cat /tmp/egress_mode 2>/dev/null)"
-            ip rule show | head -4
-            ip route show table 100 | head -8
-            sudo wg show 2>&1 | head -12
+            echo "mode-awal: direct (keputusan final setelah container siap & dites)"
+            sudo wg show 2>&1 | head -14
             echo '```'
           } >> $GITHUB_STEP_SUMMARY
 
@@ -372,8 +411,8 @@ jobs:
           sleep 5
           docker exec redroid sh -c 'ip link set eth0 mtu 1280 2>/dev/null || true'
 
-      - name: Tunggu boot + tune + VERIFIKASI EGRESS
-        timeout-minutes: 10
+      - name: Tunggu boot + tune + PILIH EGRESS BERDASARKAN TES NYATA
+        timeout-minutes: 12
         run: |
           set -x
           adb connect 127.0.0.1:5555 || true
@@ -384,16 +423,15 @@ jobs:
           done
           adb -s 127.0.0.1:5555 shell 'settings put global window_animation_scale 0; settings put global transition_animation_scale 0; settings put global animator_duration_scale 0; settings put global stay_on_while_plugged_in 7' || true
           adb -s 127.0.0.1:5555 shell 'wm size 1080x1920; wm density 320' || true
-          # ===== VERIFIKASI EGRESS NYATA + PEMULIHAN =====
+          # ===== KEPUTUSAN EGRESS: ping NYATA dari container (warp -> vps -> direct) =====
           if [ -f /tmp/egress_lib.sh ]; then
             source /tmp/egress_lib.sh
-            for i in 1 2 3; do ct_ping && break; sleep 5; done
-            ct_ping || ensure_egress || true
+            decide_egress || true
           fi
           {
             echo "## container network test"
             echo '```'
-            echo "mode: $(cat /tmp/egress_mode 2>/dev/null || echo -)"
+            echo "mode-terpilih: $(cat /tmp/egress_mode 2>/dev/null || echo -)"
             adb -s 127.0.0.1:5555 shell 'ping -c 2 -W 4 8.8.8.8 2>&1 | tail -1' || true
             adb -s 127.0.0.1:5555 shell 'ping -c 2 -W 4 google.com 2>&1 | tail -1' || true
             echo '```'
@@ -510,10 +548,9 @@ jobs:
             echo "== ip rule =="; ip rule show | head -6
             echo "== table 100 =="; ip route show table 100 | head -12
             echo "== default =="; ip route show default
-            echo "== wg =="; sudo wg show 2>&1 | head -8
+            echo "== wg =="; sudo wg show 2>&1 | head -12
             echo "== container egress =="
             adb -s 127.0.0.1:5555 shell 'ping -c 2 -W 4 8.8.8.8 2>&1 | tail -1' || true
-            adb -s 127.0.0.1:5555 shell 'printf "GET /cdn-cgi/trace HTTP/1.0\r\nHost: 1.1.1.1\r\n\r\n" | toybox nc -w 8 1.1.1.1 80 2>/dev/null' | grep -E '^(ip|warp|colo)=' || echo "(gagal)"
             echo '```'
           } >> $GITHUB_STEP_SUMMARY
           {
